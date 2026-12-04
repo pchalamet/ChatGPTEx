@@ -1,0 +1,91 @@
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from split_chatgpt import Asar, ConversionError, make_patches, replace_once, choose_source
+
+
+def fixture(path):
+    header = {'files': {
+        'first.txt': {'size': 3, 'offset': '0', 'integrity': {'blockSize': 2}},
+        'nested': {'files': {'last.txt': {'size': 4, 'offset': '3'}}},
+        'native.node': {'size': 20, 'unpacked': True},
+        'alias': {'link': 'nested/last.txt'},
+    }}
+    raw = json.dumps(header).encode()
+    padding = (-len(raw)) % 4
+    pickle_size = 4 + len(raw) + padding
+    path.write_bytes(struct.pack('<4I', 4, pickle_size + 4, pickle_size, len(raw)) + raw + b'\0' * padding + b'oldtail')
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_repack_preserves_offsets_links_unpacked_and_integrity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, output = Path(folder) / 'source.asar', Path(folder) / 'out.asar'
+            fixture(source)
+            archive = Asar(source)
+            header_hash = archive.repack(output, {'first.txt': b'longer content'})
+            result = Asar(output)
+            self.assertEqual(result.read('first.txt'), b'longer content')
+            self.assertEqual(result.read('nested/last.txt'), b'tail')
+            self.assertEqual(result.files['alias'], {'link': 'nested/last.txt'})
+            self.assertTrue(result.files['native.node']['unpacked'])
+            integrity = result.files['first.txt']['integrity']
+            self.assertEqual(integrity['hash'], hashlib.sha256(b'longer content').hexdigest())
+            self.assertEqual(len(integrity['blocks']), 7)
+            self.assertEqual(header_hash, hashlib.sha256(result.raw_header).hexdigest())
+            self.assertEqual(source.read_bytes()[-7:], b'oldtail')
+
+    def test_refuses_unknown_and_unpacked_patch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'source.asar'
+            fixture(source)
+            for name in ['missing', 'native.node', 'alias']:
+                with self.assertRaises(ConversionError):
+                    Asar(source).repack(Path(folder) / 'out.asar', {name: b'new'})
+
+    def test_rejects_truncated_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'source.asar'
+            fixture(source)
+            source.write_bytes(source.read_bytes()[:-2])
+            with self.assertRaises(ConversionError):
+                Asar(source)
+
+    def test_adapter_requires_exact_anchor(self):
+        for source in ['absent', 'anchor anchor']:
+            with self.assertRaises(ConversionError):
+                replace_once(source, 'anchor', 'new')
+
+
+class InstalledAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.source, cls.archive, _ = choose_source(None)
+        except (ConversionError, OSError):
+            raise unittest.SkipTest('Supported installed app unavailable')
+
+    def test_modes_are_distinct_and_no_account_preference_write(self):
+        for mode, expected in [('codex', 'codex'), ('chatgpt', 'work'), ('dot', 'work')]:
+            patches = make_patches(self.archive, mode)
+            mode_js = patches['webview/assets/async/49792.d8d33ace73.js'].decode()
+            self.assertIn('return ' + json.dumps(expected) + ';let t=', mode_js)
+            self.assertEqual('return \"work\";return s?u?' in mode_js, mode == 'codex')
+            self.assertIn('function m(e,t){return Promise.resolve();', mode_js)
+            sidebar = patches['webview/assets/async/163341.a0e14d03d9.js'].decode()
+            self.assertNotIn('sidebarElectron.productMode.trigger', sidebar)
+            html = patches['webview/index.html'].decode()
+            self.assertEqual('content="/dots/home"' in html, mode == 'dot')
+            for data in patches.values():
+                if b'id:"switchToMode' in data:
+                    import re
+                    for command in re.findall(rb'\{id:"switchToMode[123]".*?(?=\},\{id:|\}\])', data):
+                        self.assertIn(b'availableIn:[]', command)
+
+
+if __name__ == '__main__':
+    unittest.main()
