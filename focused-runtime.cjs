@@ -12,6 +12,13 @@
   const setName = app.setName.bind(app);
   app.setName = () => setName(config.name);
   app.setName(config.name);
+  if (config.mode === 'codex' || config.mode === 'dot') {
+    const icon = path.join(process.resourcesPath, 'focused-icon.png');
+    const setIcon = app.dock.setIcon.bind(app.dock);
+    // Keep the focused icon when the upstream app refreshes its Dock branding.
+    app.dock.setIcon = () => setIcon(icon);
+    app.whenReady().then(() => app.dock.setIcon());
+  }
   app.on('browser-window-created', (_event, window) => {
     window.setTitle(config.name);
     window.on('page-title-updated', event => {

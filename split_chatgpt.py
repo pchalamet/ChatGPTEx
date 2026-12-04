@@ -17,8 +17,14 @@ import tempfile
 
 SUPPORTED_VERSION = "26.1120.50957"
 APPS = {"codex": "MyCodex", "chatgpt": "MyChatGPT", "dot": "MyDot"}
+APP_ICONS = {"codex": "icon-codex-light.png", "dot": "assets/mydot.png"}
 MODE_FILE = "webview/assets/async/49792.d8d33ace73.js"
 SIDEBAR_FILE = "webview/assets/async/163341.a0e14d03d9.js"
+DOT_PAGE_FILE = "webview/assets/async/839938.c625c38937.js"
+SETTINGS_LAYOUTS = {
+    "webview/assets/async/468418.3491a7e111.js": ('s', 'o.L', 'g'),
+    "webview/assets/async/886197.c743fd93b0.js": ('a', 'l.L', 'h'),
+}
 
 
 class ConversionError(Exception):
@@ -154,7 +160,58 @@ def make_patches(archive, mode):
     source = source[:start] + ('function lc(e){return(0,r.jsx)("div",{className:'
         '"flex h-8 items-center px-2 text-heading-sm font-semibold",children:' +
         json.dumps(name) + '})}') + source[end:]
+    if mode == 'dot':
+        # Render only the two supported rail controls, rather than hiding a
+        # navigation menu whose popovers remain reachable by keyboard.
+        start = source.index('function t0(e){')
+        end = source.index('function t2(e){', start)
+        source = source[:start] + '''function t0(e){
+            let scope=(0,c.gh)(R.u);
+            let location=(0,u.zy)(),navigate=(0,u.Zp)();
+            let settings=location.pathname.startsWith("/settings");
+            let measure=(0,d.useCallback)(node=>{if(node)scope.set(eO.Jy,node.clientWidth)},[scope]);
+            return(0,r.jsxs)(tX,{ref:measure,className:"focused-dot-rail h-full",
+                "data-focused-dot-rail":true,"data-focused-dot-view":settings?"settings":"chat",children:[
+                    (0,r.jsx)("div",{className:"min-h-0 flex-1"}),
+                    (0,r.jsxs)("div",{className:"focused-dot-controls",children:[
+                        (0,r.jsx)(t1,{"aria-label":settings?"Back to chat":"Settings",
+                            onClick:()=>{settings?navigate("/dots/home"):(0,eK.d1)("settings","sidebar_rail")}}),
+                        (0,r.jsx)(tV,{compact:true,hideUsage:true})
+                    ]})
+                ]})}
+            ''' + source[end:]
+        source = replace_once(source, 'function mU(e){var t;',
+            'var focusedDotRouter=u;function mU(e){let focusedDotSettings=(0,focusedDotRouter.zy)().pathname.startsWith("/settings");var t;')
+        source = replace_once(source,
+            'trailingSidebarSlot:eI,hasCustomTitleBar:ey}=e,e_=',
+            'trailingSidebarSlot:focusedDotTrailingSidebar,hasCustomTitleBar:ey}=e,eI=focusedDotSettings?focusedDotTrailingSidebar:null,e_=')
+        source = replace_once(source, 'e0=(0,c.Ul)(e1),e2=eC?.appearance',
+                              'e0=((0,c.Ul)(e1),52),e2=eC?.appearance')
+        source = replace_once(source, 'th="browser-popover"===eK||"rail-only"!==td',
+                              'th=null!=eD||"browser-popover"===eK||"rail-only"!==td')
+        source = replace_once(source, '(0,r.jsx)(S.x,{bubbled:ei})',
+                              'H.value.pathname.startsWith("/settings")?(0,r.jsx)(S.x,{bubbled:ei}):null')
     patches[SIDEBAR_FILE] = source.encode()
+    if mode == 'dot':
+        # Dot has its own responsive profile panel in addition to the app's
+        # trailing tabs. Do not restore that panel from the shared preference.
+        dot_page = archive.read(DOT_PAGE_FILE).decode()
+        dot_page = replace_once(dot_page, 'tY=(0,e2.Y_)(),tV="open"===tY',
+                                'tY=((0,e2.Y_)(),"closed"),tV=!1')
+        dot_page = replace_once(dot_page, 'nS=tK&&!nb,nT=!nS', 'nS=!1,nT=!nS')
+        patches[DOT_PAGE_FILE] = dot_page.encode()
+        # Use the existing inline settings navigation instead of registering a
+        # second app-shell sidebar beside the compact Dot rail. This module is
+        # duplicated in the initial route chunk and the lazy settings chunk.
+        for settings_file, (jsx, shell, navigation) in SETTINGS_LAYOUTS.items():
+            settings_page = archive.read(settings_file).decode()
+            anchor = f'(0,{jsx}.jsx)({shell},{{contextualNavigation:{navigation},children:d}})'
+            inline = (f'(0,{jsx}.jsxs)("div",{{className:"focused-dot-settings-layout",children:['
+                      f'(0,{jsx}.jsx)("div",{{className:"sidebar settings-dialog-sidebar relative flex min-h-0 shrink-0 flex-col overflow-hidden pt-3",children:{navigation}}}),'
+                      f'(0,{jsx}.jsx)("div",{{className:"focused-dot-settings-content",children:d}})]}})')
+            replacement = f'(0,{jsx}.jsx)({shell},{{contextualNavigation:null,children:{inline}}})'
+            settings_page = replace_once(settings_page, anchor, replacement)
+            patches[settings_file] = settings_page.encode()
 
     # Remove mode commands from both renderer and native command registries.
     commands_removed = 0
@@ -184,7 +241,40 @@ def make_patches(archive, mode):
     html = archive.read('webview/index.html').decode()
     css = '''[data-sidebar-destination*="chatgpt"], [data-sidebar-destination*="codex"] {display:none!important}'''
     if mode == 'dot':
-        css += '''[data-sidebar-navigation-root] {display:none!important} [data-app-navigation-rail] > button[aria-haspopup] {display:none!important} [data-sidebar-destination]:not([data-sidebar-destination="builtin:orbit"]):not([data-sidebar-destination="builtin:dot-hub"]) {display:none!important} [data-sidebar-navigation-root] a[href="/"], [data-sidebar-navigation-root] a[href^="/space"], [data-sidebar-navigation-root] a[href^="/skills"], [data-sidebar-navigation-root] a[href^="/automations"] {display:none!important}'''
+        css += '''
+            [data-app-shell-frame] {
+                --app-shell-left-panel-width:52px!important;
+                --app-shell-animated-left-panel-width:52px!important;
+                --app-shell-navigation-rail-width:52px!important;
+            }
+            .app-shell-left-panel, [data-slate-sidebar-content] {
+                width:52px!important; min-width:52px!important; max-width:52px!important;
+            }
+            [data-sidebar-navigation-root] {display:none!important}
+            .focused-dot-rail {width:52px!important; padding-top:48px!important}
+            .focused-dot-settings-layout {
+                display:grid; grid-template-columns:240px minmax(0,1fr);
+                width:100%; height:100%; min-width:0; flex:1;
+            }
+            .settings-dialog-sidebar {
+                width:240px!important; min-width:240px!important; max-width:240px!important;
+            }
+            .focused-dot-settings-content {min-width:0; width:100%; height:100%; overflow:auto}
+        '''
+        dot_css = '''
+            [data-app-shell-header-toolbar],
+            [class~="group/sidebar-trigger"], [data-app-shell-sidebar-trigger],
+            [data-app-shell-frame] [role="menubar"],
+            [data-app-shell-frame] button[aria-label="Show tabs"] {display:none!important}
+        '''
+        # Settings keeps its category navigation; the chat has no sidebar or
+        # header controls. :has tracks client-side routing without DOM mutation.
+        scope = 'html:has(.focused-dot-rail[data-focused-dot-view="chat"]) '
+        for rule in dot_css.split('}'):
+            if '{' in rule:
+                selectors, declarations = rule.split('{', 1)
+                css += ','.join(scope + selector.strip() for selector in selectors.split(',')) + '{' + declarations + '}'
+        css += '.focused-dot-controls{display:flex;flex-direction:column;align-items:center;gap:8px;flex:none}.focused-dot-controls>*{flex:none!important}'
         html = replace_once(html, '<head>', '<head>\n<meta name="initial-route" content="/dots/home">')
     else:
         css += '''[data-sidebar-navigation-root] a[href^="/dots"], [data-sidebar-destination*="orbit"], [data-sidebar-destination="builtin:dot-hub"], [data-sidebar-destination="builtin:presence"] {display:none!important}'''
@@ -245,6 +335,32 @@ def update_integrity_digest(app, integrity):
         stream.write(digest.digest())
 
 
+def configure_app_icon(app, mode, info):
+    source_name = APP_ICONS.get(mode)
+    if source_name is None:
+        return
+    resources = app / 'Contents/Resources'
+    source = (Path(__file__).parent / source_name) if mode == 'dot' else resources / source_name
+    if not source.is_file():
+        raise ConversionError(f'Application icon missing: {source_name}')
+    png = resources / 'focused-icon.png'
+    shutil.copyfile(source, png)
+    with tempfile.TemporaryDirectory(prefix='chatgptex-icon-') as folder:
+        iconset = Path(folder) / 'focused.iconset'
+        iconset.mkdir()
+        for size in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                pixels = size * scale
+                suffix = '@2x' if scale == 2 else ''
+                run(['/usr/bin/sips', '-z', pixels, pixels, png, '--out',
+                     iconset / f'icon_{size}x{size}{suffix}.png'])
+        run(['/usr/bin/iconutil', '-c', 'icns', iconset, '-o',
+             resources / 'focused-icon.icns'])
+    info.pop('CFBundleIconName', None)
+    info['CFBundleIconFile'] = 'focused-icon.icns'
+    info['CodexAppIconBaseName'] = 'focused-icon'
+
+
 def configure_bundle(app, name, mode, header_hash):
     plist_path = app / 'Contents/Info.plist'
     info = plistlib.loads(plist_path.read_bytes())
@@ -252,6 +368,7 @@ def configure_bundle(app, name, mode, header_hash):
     bundle_id = 'local.chatgptex.' + mode
     info.update(CFBundleName=name, CFBundleDisplayName=name, CFBundleIdentifier=bundle_id,
                 CrProductDirName=bundle_id, CFBundleAlternateNames=[name], MDItemKeywords=name)
+    configure_app_icon(app, mode, info)
     info['ElectronAsarIntegrity'] = {'Resources/app.asar': {'algorithm': 'SHA256', 'hash': header_hash}}
     # Avoid stealing codex/http/https callbacks and document associations from the official app.
     for key in ['CFBundleURLTypes', 'CFBundleDocumentTypes', 'UTExportedTypeDeclarations',

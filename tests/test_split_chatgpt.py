@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from split_chatgpt import Asar, ConversionError, make_patches, replace_once, choose_source
+from split_chatgpt import Asar, ConversionError, make_patches, replace_once, choose_source, SETTINGS_LAYOUTS
 
 
 def fixture(path):
@@ -85,6 +85,23 @@ class InstalledAdapterTests(unittest.TestCase):
                     import re
                     for command in re.findall(rb'\{id:"switchToMode[123]".*?(?=\},\{id:|\}\])', data):
                         self.assertIn(b'availableIn:[]', command)
+
+    def test_dot_settings_layout_covers_every_bundled_copy(self):
+        # A shared webpack module can be supplied by either the startup chunk
+        # or a lazy chunk. Missing one silently restores the broken sidebar.
+        layouts = {
+            path for path in self.archive.files
+            if path.startswith('webview/') and path.endswith('.js')
+            and b'sidebar settings-dialog-sidebar' in self.archive.read(path)
+        }
+        self.assertEqual(layouts, set(SETTINGS_LAYOUTS))
+        dot = make_patches(self.archive, 'dot')
+        chatgpt = make_patches(self.archive, 'chatgpt')
+        for path, (jsx, shell, navigation) in SETTINGS_LAYOUTS.items():
+            anchor = f'(0,{jsx}.jsx)({shell},{{contextualNavigation:{navigation},children:d}})'
+            self.assertNotIn(anchor.encode(), dot[path])
+            self.assertIn(f'(0,{jsx}.jsx)({shell},{{contextualNavigation:null,children:'.encode(), dot[path])
+            self.assertNotIn(path, chatgpt)
 
 
 if __name__ == '__main__':
