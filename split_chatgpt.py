@@ -180,6 +180,8 @@ def make_patches(archive, mode):
                     ]})
                 ]})}
             ''' + source[end:]
+        source = replace_once(source,
+            '(0,r.jsx)("div",{"aria-hidden":"true",className:d})', 'null')
         source = replace_once(source, 'function mU(e){var t;',
             'var focusedDotRouter=u;function mU(e){let focusedDotSettings=(0,focusedDotRouter.zy)().pathname.startsWith("/settings");var t;')
         source = replace_once(source,
@@ -246,18 +248,48 @@ def make_patches(archive, mode):
                 --app-shell-left-panel-width:52px!important;
                 --app-shell-animated-left-panel-width:52px!important;
                 --app-shell-navigation-rail-width:52px!important;
+                --app-shell-rail-corner-radius:0px!important;
+                --app-shell-sidebar-divider:transparent!important;
             }
             .app-shell-left-panel, [data-slate-sidebar-content] {
                 width:52px!important; min-width:52px!important; max-width:52px!important;
             }
             [data-sidebar-navigation-root] {display:none!important}
-            .focused-dot-rail {width:52px!important; padding-top:48px!important}
+            .focused-dot-rail {
+                width:52px!important; padding-top:48px!important;
+                background:var(--color-surface)!important;
+            }
+            [data-app-shell-surface-backing] {inset-inline-start:0!important}
+            .focused-dot-rail[data-focused-dot-view="settings"] {
+                background:transparent!important;
+            }
+            [data-app-shell-frame]:has(.focused-dot-rail[data-focused-dot-view="settings"])
+            [data-app-shell-surface-backing] {
+                background-image:linear-gradient(to right,
+                    var(--color-token-bg-fog) 52px, var(--color-surface) 52px)!important;
+            }
+            [data-app-shell-main-surface], [data-app-shell-surface-backing],
+            [data-app-shell-main-titlebar],
+            .macPane-G9W9ek, .macPane-G9W9ek>main {
+                border-radius:0!important; border-width:0!important;
+                box-shadow:none!important; clip-path:none!important;
+            }
+            [data-app-shell-titlebar-divider],
+            [data-app-shell-rail-header-divider],
+            .focused-dot-rail>[aria-hidden="true"] {display:none!important}
+            .focused-dot-rail::after {
+                content:""; position:absolute; inset-inline-end:0;
+                top:6px; bottom:0;
+                width:var(--border-width-hairline,1px);
+                background:var(--color-border); opacity:.5; pointer-events:none;
+            }
             .focused-dot-settings-layout {
                 display:grid; grid-template-columns:240px minmax(0,1fr);
                 width:100%; height:100%; min-width:0; flex:1;
             }
             .settings-dialog-sidebar {
                 width:240px!important; min-width:240px!important; max-width:240px!important;
+                padding-top:var(--app-shell-titlebar-height,46px)!important;
             }
             .focused-dot-settings-content {min-width:0; width:100%; height:100%; overflow:auto}
         '''
