@@ -28,7 +28,39 @@ python3 split_chatgpt.py --only dot --destination ./dist
 
 ## Generated applications
 
-Each generated app has a distinct bundle identifier, window title, and Electron profile under `~/Library/Application Support/MyCodex` (or MyChatGPT/MyDot). A native launcher selects that profile before Chromium starts. The sidebar mode selector is replaced with the app name; mode commands are unavailable; mode presentation is pinned locally without changing the account's shared Work/Codex setting. MyDot starts at `/dots/home` with a fixed 52-point rail matching Codex containing only settings and the profile avatar; its chat sidebar, Explore menu, and top navigation controls are removed. A subtle straight hairline divider starts below the original translucent title area, keeping the traffic-light controls together. Settings navigation starts below those controls, and the rail uses the same gray background as the Settings navigation while that view is open. Other copies hide Dot navigation. Automatic updates are disabled in the copies. Rebuild from a supported official installation to update them.
+Each copy has its own application identity and Electron profile:
+
+| Application | Bundle identifier | Electron profile |
+| --- | --- | --- |
+| MyCodex | `local.chatgptex.codex` | `~/Library/Application Support/MyCodex` |
+| MyChatGPT | `local.chatgptex.chatgpt` | `~/Library/Application Support/MyChatGPT` |
+| MyDot | `local.chatgptex.dot` | `~/Library/Application Support/MyDot` |
+
+The sidebar product combobox is replaced with the app name, and mode-switching commands are disabled. Each copy pins its local presentation without changing the account's shared Work/Codex preference. MyCodex and MyChatGPT hide Dot navigation.
+
+### How the copies run
+
+The converter copies the installed Electron application, patches its bundled JavaScript and CSS, adds a native launcher, and signs the result locally. These changes are saved in each generated `.app`; startup runs that patched copy rather than hot-patching or launching the original application. The original does not need to be running.
+
+The native launcher selects the copy's Chromium user-data directory before Electron starts. The injected runtime maintains the app's name and custom Dock icon and disables automatic updates. Profiles remain separate, while account/server data and `~/.codex` configuration and tooling can be shared.
+
+### Application icons
+
+| Application | Finder and Dock icon |
+| --- | --- |
+| MyCodex | The official Codex icon bundled with the source application |
+| MyChatGPT | The source application's ChatGPT icon |
+| MyDot | A white, fluffy Dot character facing right on a white rounded-square background |
+
+MyDot's final icon is adapted from the OpenAI website reference supplied in this chat. The converter builds the macOS icon sizes from `assets/mydot.png` and maintains the same image in the Dock. See [the icon provenance and source links](assets/README.md).
+
+### MyDot layout and Settings
+
+MyDot opens the **“Your dot” companion** at `/dots/home`. Its main view keeps only the chat, with a fixed **52-point side rail** matching Codex's width. The rail contains Settings and the profile avatar at the bottom. The chat sidebar, Explore menu, in-app top navigation, tab controls, and automatically restored trailing profile/details panel are removed. The native macOS menu bar remains available.
+
+The chat rail uses the chat surface color. Its separator is a subtle, straight hairline beginning below the title area, with no rounded corner or extra title bar. The window controls stay together above it.
+
+Opening Settings retains the narrow rail and displays a **240-point category column** beside the settings content. The heading and search field sit below the window controls. The rail, the area behind those controls, and the category column use the same gray background, avoiding a contrasting block or a doubled translucent layer. The rail's Settings control becomes **Back to chat** while Settings is open. Returning to chat restores the chat rail color.
 
 ## Notifications and Dock badges
 
@@ -44,7 +76,7 @@ These are local visibility filters. They do not move, delete, archive, or change
 
 ## Limitations
 
-The copies retain shared Electron libraries, native tools, and web assets used by login, settings, documents, and Dot delegation. This is a focused UI conversion, not a fully tree-shaken build or a security boundary between products. MyCodex uses the bundled Codex icon; MyDot uses the white Dot character facing right on a white rounded-square background; MyChatGPT retains the original ChatGPT icon. Finder and Dock icons are set when building the copies. Account/server data, keychain services, configured hosts, and `~/.codex` tooling may still be shared. Existing cookies are not copied; sign-in may be required.
+The copies retain shared Electron libraries, native tools, and web assets used by login, settings, documents, and Dot delegation. This is a focused UI conversion, not a fully tree-shaken build or a security boundary between products. Account/server data, keychain services, configured hosts, and `~/.codex` tooling may still be shared. Existing cookies are not copied; sign-in may be required.
 
 Modified bundles are signed locally (ad hoc), not with OpenAI's identity. OS permissions may need to be granted again. Apple push notifications, associated domains, shared keychain access, and other capabilities requiring OpenAI's signing identity cannot be guaranteed. Original URL/document handlers are removed from copies to avoid claiming the official app's links; localhost-based login remains available if supported by the installed version. End-to-end authentication and account-specific Dot access require manual validation.
 
@@ -60,10 +92,24 @@ node --test tests/focused-notifications.test.cjs
 node --test tests/focused-threads.test.cjs
 ```
 
-The archive tests cover repacking, integrity hashes, preserved native modules and links, and invalid input. The installed-bundle test checks the mode patches against a compatible local application and skips when one is unavailable. Notification tests run mixed-source routing scenarios and execute the patched badge selectors and native delivery guards without displaying real alerts. They require Node.js. Each build also verifies its signature and repacked file contents. Launch checks reached the ChatGPT and Dot screens; full conversation workflows and the final Codex composer patch still need manual verification.
+The archive tests cover repacking, integrity hashes, preserved native modules and links, and invalid input. Installed-bundle tests check all three adapters and skip when a compatible application is unavailable. Node.js is required for the JavaScript tests and the Python tests that execute generated JavaScript.
+
+Notification tests exercise mixed-source routing, the patched badge selectors, and native delivery guards without displaying real alerts. Thread tests cover source ownership, older Codex tasks, project pagination constraints, intact history-cache writes, and every bundled copy of the search merge helper. Generated renderer/native scripts are also checked for JavaScript syntax errors. Each build verifies its signature and repacked file contents.
+
+The current milestone passed **18 tests** against the supported source version. Live launch checks reached all three apps' composers. MyDot's chat rail and Settings layout were visually checked. Live searches confirmed that a Codex thread appears in MyCodex and is absent from MyChatGPT, with the reverse result for a ChatGPT conversation. Live incoming notification delivery, full conversation workflows, and account-specific authentication still require real-world validation.
 
 Keep `split_chatgpt.py`, `focused-launcher.c`, `focused-runtime.cjs`, `focused-notifications.cjs`, `focused-threads.cjs`, and the `assets` directory together. The converter compiles the launcher and prepends the runtime when creating each copy. Generated application bundles are not included in this repository.
 
 ## Updating and uninstalling
 
-To uninstall, quit a copy and move its `.app` to Trash. Its separate profile remains unless you also remove it. To rebuild, move your existing generated copies aside first. `chatgptex-build.json` in the output directory records source provenance.
+The generated copies stay on the version they were built from. Updating the original application does **not** update them. After an upstream update, rerun the converter against a supported installed version. If that version changes the internal bundle structure, the adapter must be updated first; unsupported versions are rejected.
+
+To rebuild and replace installed copies:
+
+1. Quit the generated apps you want to replace.
+2. Build into a fresh output directory, or move existing generated `.app` bundles aside before using the same destination. The CLI refuses to overwrite an existing output app.
+3. Install the newly generated bundles in `~/Applications` and launch them normally.
+
+Replacing the `.app` bundles preserves the separate profiles, sign-in state, and locally saved preferences in Application Support. `chatgptex-build.json` in the output directory records source provenance. The source application remains unchanged throughout.
+
+To uninstall, quit a copy and move its `.app` to Trash. Its separate profile remains unless you also remove it.
