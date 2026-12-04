@@ -4,8 +4,12 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import subprocess
+import shutil
 
-from split_chatgpt import Asar, ConversionError, make_patches, replace_once, choose_source, SETTINGS_LAYOUTS
+from split_chatgpt import (Asar, ConversionError, make_patches, replace_once, choose_source,
+                          SETTINGS_LAYOUTS, NOTIFICATIONS_FILE, NATIVE_NOTIFICATIONS_FILE)
+from split_chatgpt import patch_module, MODE_FILE
 
 
 def fixture(path):
@@ -101,7 +105,69 @@ class InstalledAdapterTests(unittest.TestCase):
             anchor = f'(0,{jsx}.jsx)({shell},{{contextualNavigation:{navigation},children:d}})'
             self.assertNotIn(anchor.encode(), dot[path])
             self.assertIn(f'(0,{jsx}.jsx)({shell},{{contextualNavigation:null,children:'.encode(), dot[path])
-            self.assertNotIn(path, chatgpt)
+            self.assertIn(anchor.encode(), chatgpt.get(path, self.archive.read(path)))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for notification adapter execution')
+    def test_notification_badges_and_native_delivery(self):
+        fixtures = {}
+        for mode in ['codex', 'chatgpt', 'dot']:
+            patches = make_patches(self.archive, mode)
+            renderer = patches[NOTIFICATIONS_FILE].decode()
+            start = renderer.index('hY=(0,C.un)') + len('hY=')
+            end = renderer.index(';function hQ()', start)
+            native = patches[NATIVE_NOTIFICATIONS_FILE].decode()
+            begin = native.index('showNotification(e,t,r,n,i,s){') + len('showNotification(e,t,r,n,i,s){')
+            finish = native.index('let a,o,', begin)
+            fixtures[mode] = {'badge': renderer[start:end], 'nativeGuard': native[begin:finish]}
+            with tempfile.TemporaryDirectory() as folder:
+                for index, path in enumerate([MODE_FILE, NOTIFICATIONS_FILE, NATIVE_NOTIFICATIONS_FILE]):
+                    script = Path(folder) / (str(index) + ('.mjs' if path.startswith('webview/') else '.cjs'))
+                    script.write_bytes(patches[path])
+                    result = subprocess.run(['node', '--check', str(script)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        result = subprocess.run(['node', str(Path(__file__).with_name('notification-adapter.cjs'))],
+                                input=json.dumps(fixtures), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[:2000])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for thread adapter execution')
+    def test_thread_views_preserve_history_writes_and_native_page_filters(self):
+        fixtures = {}
+        for mode in ['codex', 'chatgpt', 'dot']:
+            patches = make_patches(self.archive, mode)
+            renderer = patches[MODE_FILE].decode()
+            modules = {}
+            for name in ['p0Ph', 'VrzK', 'B5Qz']:
+                def capture(module):
+                    modules[name] = module[module.index('(function(') + 1:-1]
+                    return module
+                patch_module(renderer, name, capture)
+            native = patches[NATIVE_NOTIFICATIONS_FILE].decode()
+            anchor = 'async readPage({hostId:e,cursor:t,filter:r,limit:n,manualOrder:i,sortKey:s,sourceHistory:a}){'
+            start = native.index(anchor) + len(anchor)
+            end = native.index('eRP(n,"page limit")', start)
+            search_functions = []
+            for path in self.archive.files:
+                if not path.startswith('webview/') or not path.endswith('.js'):
+                    continue
+                original = self.archive.read(path).decode()
+                marker = 'lU:function(e,t){let'
+                position = original.find(marker)
+                if position < 0 or 'searchPreview' not in original[position:position + 700]:
+                    continue
+                patched = patches.get(path, self.archive.read(path)).decode()
+                begin = patched.index('lU:function(e,t){') + len('lU:')
+                finish = patched.index('},tZ:function', begin) + 1
+                search_functions.append(patched[begin:finish])
+                with tempfile.TemporaryDirectory() as folder:
+                    script = Path(folder) / 'search.mjs'
+                    script.write_text(patched)
+                    result = subprocess.run(['node', '--check', str(script)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr[:1000])
+            self.assertEqual(len(search_functions), 10)
+            fixtures[mode] = {'modules': modules, 'pageGuard': native[start:end], 'search': search_functions}
+        result = subprocess.run(['node', str(Path(__file__).with_name('thread-list-adapter.cjs'))],
+                                input=json.dumps(fixtures), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[:2000])
 
 
 if __name__ == '__main__':

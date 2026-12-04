@@ -1,6 +1,8 @@
 // Prepended to the installed application's main entry by split_chatgpt.py.
 (() => {
   const config = __FOCUSED_CONFIG__;
+  globalThis.__focusedNotifications = (__FOCUSED_NOTIFICATION_POLICY__)(config.mode);
+  globalThis.__focusedThreads = (__FOCUSED_THREAD_POLICY__)(config.mode);
   const { app } = require('electron');
   const path = require('node:path');
   const profile = path.join(app.getPath('appData'), config.name);

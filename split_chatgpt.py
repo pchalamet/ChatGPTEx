@@ -21,6 +21,8 @@ APP_ICONS = {"codex": "icon-codex-light.png", "dot": "assets/mydot.png"}
 MODE_FILE = "webview/assets/async/49792.d8d33ace73.js"
 SIDEBAR_FILE = "webview/assets/async/163341.a0e14d03d9.js"
 DOT_PAGE_FILE = "webview/assets/async/839938.c625c38937.js"
+NOTIFICATIONS_FILE = "webview/assets/async/886197.c743fd93b0.js"
+NATIVE_NOTIFICATIONS_FILE = ".vite/build/early-bootstrap-916-5cf181a62de3d3c8.js"
 SETTINGS_LAYOUTS = {
     "webview/assets/async/468418.3491a7e111.js": ('s', 'o.L', 'g'),
     "webview/assets/async/886197.c743fd93b0.js": ('a', 'l.L', 'h'),
@@ -121,6 +123,141 @@ def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ConversionError(f"Unsupported bundle: expected one patch anchor: {old[:90]}")
     return text.replace(old, new, 1)
+
+
+def patch_module(source, module_id, rewrite):
+    marker = module_id + ':(function('
+    start = source.index(marker)
+    boundary = re.search(r'\}\),[\w$"-]+:\(function\(', source[start:])
+    if boundary is None:
+        raise ConversionError(f'Module boundary missing: {module_id}')
+    end = start + boundary.start() + 2
+    return source[:start] + rewrite(source[start:end]) + source[end:]
+
+
+def patch_thread_lists(archive, patches, mode):
+    policy = Path(__file__).with_name('focused-threads.cjs').read_text()
+    policy = policy.split('module.exports = ', 1)[1].strip().removesuffix(';')
+    if mode == 'dot':
+        return policy
+    source = patches[MODE_FILE].decode()
+    # Catalog hydration and live deltas use this same projection. Keep the
+    # shared database and original readers intact; filter only view membership.
+    source = patch_module(source, 'B5Qz', lambda module: replace_once(module,
+        'd=new Set(t);', 'd=new Set(Array.from(t).filter(key=>focusedThreads.allows(n(key))));'))
+    # Keep the writable legacy cache intact. Its existing display predicate
+    # applies product ownership without replacing its signal with an atom family.
+    source = patch_module(source, 'VrzK', lambda module: replace_once(module,
+        'r:function(e,t){switch(t)',
+        'r:function(e,t){if(!focusedThreads.allows({sourceKind:"chatgpt",conversationOrigin:e}))return false;switch(t)'))
+    if mode == 'chatgpt':
+        def hide_coding_history(module):
+            module = replace_once(module,
+                'eT=(0,u.un)(O.u,({get:e,scope:t})=>{var n;',
+                'eT=(0,u.un)(O.u,({get:e,scope:t})=>{return [];var n;')
+            module = replace_once(module, 'function eu(e,t){let n=e(el).byKey.get(t);',
+                'function eu(e,t){return null;let n=e(el).byKey.get(t);')
+            return replace_once(module, 'eI=(0,u.i1)(O.u,(e,{get:t})=>{let n=',
+                'eI=(0,u.i1)(O.u,(e,{get:t})=>{return null;let n=')
+        source = patch_module(source, 'r6TF', hide_coding_history)
+    patches[MODE_FILE] = ('var focusedThreads=(' + policy + ')(' + json.dumps(mode) + ');'
+                         'globalThis.__focusedThreadView=focusedThreads;\n' + source).encode()
+    # The search merge helper is duplicated across lazy chunks. Cover every
+    # definition so loading a chat picker cannot restore unfiltered results.
+    search_copies = 0
+    for path in archive.files:
+        if not path.startswith('webview/') or not path.endswith('.js'):
+            continue
+        data = patches.get(path, archive.read(path)).decode()
+        anchor = 'lU:function(e,t){let'
+        position = data.find(anchor)
+        if position < 0 or 'searchPreview' not in data[position:position + 700]:
+            continue
+        data = replace_once(data, anchor,
+            'lU:function(e,t){e=e.filter(value=>globalThis.__focusedThreadView.allowsSearchResult(value));let')
+        patches[path] = data.encode()
+        search_copies += 1
+    if search_copies != 10:
+        raise ConversionError(f'Unsupported search merge layout: {search_copies} copies')
+
+    native = patches.get(NATIVE_NOTIFICATIONS_FILE, archive.read(NATIVE_NOTIFICATIONS_FILE)).decode()
+    # Apply the origin filter before the SQL page is read, preserving real
+    # pagination and avoiding blank pages with hidden rows or incorrect cursors.
+    anchor = 'async readPage({hostId:e,cursor:t,filter:r,limit:n,manualOrder:i,sortKey:s,sourceHistory:a}){'
+    native = replace_once(native, anchor, anchor +
+        'if(!globalThis.__focusedThreads.allowsHost(e)||globalThis.__focusedThreads.conflicts(e,r))'
+        'return{entries:[],nextCursor:null,hasSourceMore:false};'
+        'r=globalThis.__focusedThreads.pageFilter(e,r);')
+    native = replace_once(native, 'async readMembership(e){let{hostId:t,limit:r,',
+        'async readMembership(e){if(!globalThis.__focusedThreads.allowsHost(e.hostId))'
+        'return{threadIds:[],observationSequences:[],nextCursor:null};'
+        'if(e.hostId.startsWith("chatgpt:"))return null;let{hostId:t,limit:r,')
+    native = replace_once(native, 'async readThreadCount(e){return"chatgpt"===',
+        'async readThreadCount(e){if(!globalThis.__focusedThreads.allowsHost(e))return 0;return"chatgpt"===')
+    native = replace_once(native, 'async readEntries(e){if(e.length>th.iFb)',
+        'async readEntries(e){e=e.filter(entry=>globalThis.__focusedThreads.allowsHost(entry.hostId));if(e.length>th.iFb)')
+    native = replace_once(native, 'return null==i?[]:[i]})}async removeMissingEntry(e){',
+        'return null==i||!globalThis.__focusedThreads.allows(i)?[]:[i]})}async removeMissingEntry(e){')
+    native = replace_once(native, 'entries:t.entries,removedThreadIds:t.mutation.removedThreadIds,',
+        'entries:t.entries.filter(entry=>globalThis.__focusedThreads.allows(entry)),removedThreadIds:t.mutation.removedThreadIds,')
+    patches[NATIVE_NOTIFICATIONS_FILE] = native.encode()
+    return policy
+
+
+def patch_notifications(archive, patches, mode):
+    policy = Path(__file__).with_name('focused-notifications.cjs').read_text()
+    policy = policy.split('module.exports = ', 1)[1].strip().removesuffix(';')
+    source = patches.get(NOTIFICATIONS_FILE, archive.read(NOTIFICATIONS_FILE)).decode()
+    start = source.index('hY=(0,C.un)(k.u,({get:e})=>{')
+    end = source.index(';function hQ()', start)
+    original_badge = source[start:end]
+    if mode == 'codex':
+        badge = replace_once(original_badge,
+            'if(e(hz.Sd))return e(hW.rJ).data??0;let t=e(oU.lP),n=e(h$),',
+            'let t="codex",n=new Set(e(h$)),')
+        badge = replace_once(badge,
+            'i=new Set(e(hX.bd).allSidebarThreadKeys);',
+            'i=new Set(e(hX.bd).allSidebarThreadKeys);'
+            'for(let profile of e(hG.Tr)??[])if(profile.active_root_thread_id)n.add(profile.active_root_thread_id);'
+            'let primary=e(hH.DU);if(primary?.active_root_thread_id)n.add(primary.active_root_thread_id);')
+        badge = replace_once(badge,
+            'if(e(hH.aB)){let t=e(hH.NW,{enabled:!1});for(let n of e(hF.Lg)){let a=(0,um.OC)(n);null!=a&&e(uN.ic,a)!==t&&i.delete(n)}}', '')
+    elif mode == 'chatgpt':
+        badge = '''hY=(0,C.un)(k.u,({get:e})=>{
+            let host=e(st.n);
+            return focusedNotifications.chatgptCount((0,rJ.uX)(e(rJ.zS)),host,entry=>{
+                let override=e(hO.Tp,entry.threadId);
+                return override?.hostId===host?override.status:entry.asyncStatus;
+            });
+        })'''
+    else:
+        badge = '''hY=(0,C.un)(k.u,({get:e})=>{
+            let profile=e(hH.DU);
+            return focusedNotifications.dotCount(profile?e(pt.ZK,profile.id).data:null);
+        })'''
+    source = source[:start] + badge + source[end:]
+    # Keep upstream mute, permission, deduplication and visibility checks. Filter
+    # after the notification context identifies Dot/background-agent activity.
+    source = replace_once(source,
+        'y.v.info("[desktop-notifications] show notification",',
+        '''let primary=n.get(hH.DU),root=primary?.active_root_thread_id;
+        if(!focusedNotifications.allows(x?{...S,fromDot:true}:S,{
+            hostId:e,
+            sourceKind:null==h?void 0:n.get(rJ.Ns,{hostId:e,threadId:h})?.sourceKind,
+            primaryDot:!!root&&(h===root||i?.attachedToThreadId===root)
+        }))return;
+        y.v.info("[desktop-notifications] show notification",''')
+    source = 'var focusedNotifications=(' + policy + ')(' + json.dumps(mode) + ');\n' + source
+    patches[NOTIFICATIONS_FILE] = source.encode()
+    # The native boundary also covers direct Dot messages, native push delivery
+    # and notifications created without the renderer (such as worktree failures).
+    native = patches.get(NATIVE_NOTIFICATIONS_FILE, archive.read(NATIVE_NOTIFICATIONS_FILE)).decode()
+    native = replace_once(native, 'showNotification(e,t,r,n,i,s){let a,o,',
+        'showNotification(e,t,r,n,i,s){'
+        'if(!globalThis.__focusedNotifications.allows(e)){s?.("disabled");n?.();return}'
+        'let a,o,')
+    patches[NATIVE_NOTIFICATIONS_FILE] = native.encode()
+    return policy
 
 
 def make_patches(archive, mode):
@@ -236,9 +373,13 @@ def make_patches(archive, mode):
     if commands_removed < 3:
         raise ConversionError("Mode command adapter did not match")
 
+    thread_policy = patch_thread_lists(archive, patches, mode)
+    notification_policy = patch_notifications(archive, patches, mode)
     main = package["main"]
     runtime = Path(__file__).with_name('focused-runtime.cjs').read_text()
     runtime = runtime.replace('__FOCUSED_CONFIG__', json.dumps({'name': name, 'mode': mode}))
+    runtime = runtime.replace('__FOCUSED_NOTIFICATION_POLICY__', notification_policy)
+    runtime = runtime.replace('__FOCUSED_THREAD_POLICY__', thread_policy)
     patches[main] = runtime.encode() + b'\n' + patches.get(main, archive.read(main))
     html = archive.read('webview/index.html').decode()
     css = '''[data-sidebar-destination*="chatgpt"], [data-sidebar-destination*="codex"] {display:none!important}'''
