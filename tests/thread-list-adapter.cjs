@@ -11,7 +11,8 @@ for (const [mode, fixture] of Object.entries(fixtures)) {
     A4: (_, read, write) => ({ read, write }),
   };
   const get = (atom, key) => atom.read ? atom.read({ get })
-    : atom.keyed ? atom.keyed.has(key) ? atom.keyed.get(key) : atom.initial(key) : atom.value;
+    : atom.keyed ? atom.keyed.has(key) ? atom.keyed.get(key)
+      : typeof atom.initial === 'function' ? atom.initial(key) : atom.initial : atom.value;
   const set = (atom, ...args) => {
     if (atom.write) return atom.write(args[0], { get, set });
     if (atom.keyed) return atom.keyed.set(args[0], args[1]);
@@ -20,8 +21,12 @@ for (const [mode, fixture] of Object.entries(fixtures)) {
   const focusedThreads = createPolicy(mode);
   const load = name => {
     const exports = {};
-    const require = id => id === 'Q840' ? atoms : id === 'OWtl' ? { u: null } : {};
-    require.d = (_, __, values) => Object.assign(exports, values);
+    const require = id => id === 'Q840' ? atoms : id === 'OWtl' ? { u: null }
+      : id === 'QYuq' ? { $: initial => ({ initial, keyed: new Map() }) } : {};
+    require.d = (_, getters, values) => {
+      for (const [name, get] of Object.entries(getters)) Object.defineProperty(exports, name, { get });
+      Object.assign(exports, values);
+    };
     vm.runInNewContext('(' + fixture.modules[name] + ')', { focusedThreads })(null, exports, require);
     return exports;
   };

@@ -15,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 
-SUPPORTED_VERSION = "26.1120.50957"
+LEGACY_VERSION = "26.1120.50957"
+SUPPORTED_VERSION = "26.1201.41126"
+SUPPORTED_VERSIONS = (LEGACY_VERSION, SUPPORTED_VERSION)
 APPS = {"codex": "MyCodex", "chatgpt": "MyChatGPT", "dot": "MyDot"}
 APP_ICONS = {"codex": "icon-codex-light.png", "dot": "assets/mydot.png"}
 MODE_FILE = "webview/assets/async/49792.d8d33ace73.js"
@@ -27,6 +29,11 @@ SETTINGS_LAYOUTS = {
     "webview/assets/async/468418.3491a7e111.js": ('s', 'o.L', 'g'),
     "webview/assets/async/886197.c743fd93b0.js": ('a', 'l.L', 'h'),
 }
+
+CURRENT_MODE_FILE = "webview/assets/async/710843.f4148803f3.js"
+CURRENT_SHELL_FILE = "webview/assets/async/938697.dc954367ad.js"
+CURRENT_DOT_FILE = "webview/assets/async/310179.240295a81c.js"
+CURRENT_NATIVE_FILE = ".vite/build/early-bootstrap-916-3539fd2a37f1bebe.js"
 
 
 class ConversionError(Exception):
@@ -48,9 +55,10 @@ class Asar:
             self.header = json.loads(self.raw_header)
             self.data_offset = 8 + header_size
         self.files = dict(self.walk(self.header))
+        archive_size = self.path.stat().st_size
         for name, entry in self.files.items():
             if "offset" in entry and (int(entry["offset"]) < 0 or entry["size"] < 0 or
-                    self.data_offset + int(entry["offset"]) + entry["size"] > self.path.stat().st_size):
+                    self.data_offset + int(entry["offset"]) + entry["size"] > archive_size):
                 raise ConversionError(f"Invalid ASAR offset: {name}")
 
     @classmethod
@@ -119,6 +127,48 @@ class Asar:
         return hashlib.sha256(raw).hexdigest()
 
 
+class AppArchives:
+    """Present the bundle's packed files as one tree to the patch adapters."""
+
+    def __init__(self, app, renderer=None):
+        self.archives = {app.path.name: app}
+        if renderer is not None:
+            self.archives[renderer.path.name] = renderer
+        self.files = {}
+        for archive in self.archives.values():
+            for path in archive.files:
+                if path in self.files:
+                    raise ConversionError(f"Duplicate packed file across archives: {path}")
+                self.files[path] = archive
+
+    @property
+    def raw_header(self):
+        return self.archives["app.asar"].raw_header
+
+    def read(self, path):
+        return self.files[path].read(path)
+
+    def repack(self, resources, patches):
+        patches_by_archive = {name: {} for name in self.archives}
+        for path, data in patches.items():
+            patches_by_archive[self.files[path].path.name][path] = data
+        integrity = {}
+        for name, archive in self.archives.items():
+            target = resources / name
+            rewritten = target.with_suffix('.new')
+            changes = patches_by_archive[name]
+            header_hash = archive.repack(rewritten, changes)
+            rewritten.replace(target)
+            generated = Asar(target)
+            if hashlib.sha256(generated.raw_header).hexdigest() != header_hash:
+                raise ConversionError(f"Repacked header integrity mismatch: {name}")
+            for path, expected in changes.items():
+                if generated.read(path) != expected:
+                    raise ConversionError(f"Repacked file mismatch: {path}")
+            integrity[f"Resources/{name}"] = {"algorithm": "SHA256", "hash": header_hash}
+        return integrity
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ConversionError(f"Unsupported bundle: expected one patch anchor: {old[:90]}")
@@ -135,12 +185,14 @@ def patch_module(source, module_id, rewrite):
     return source[:start] + rewrite(source[start:end]) + source[end:]
 
 
-def patch_thread_lists(archive, patches, mode):
+def patch_thread_lists(archive, patches, mode, current=False):
     policy = Path(__file__).with_name('focused-threads.cjs').read_text()
     policy = policy.split('module.exports = ', 1)[1].strip().removesuffix(';')
     if mode == 'dot':
         return policy
-    source = patches[MODE_FILE].decode()
+    mode_file = CURRENT_MODE_FILE if current else MODE_FILE
+    native_file = CURRENT_NATIVE_FILE if current else NATIVE_NOTIFICATIONS_FILE
+    source = patches[mode_file].decode()
     # Catalog hydration and live deltas use this same projection. Keep the
     # shared database and original readers intact; filter only view membership.
     source = patch_module(source, 'B5Qz', lambda module: replace_once(module,
@@ -159,8 +211,18 @@ def patch_thread_lists(archive, patches, mode):
                 'function eu(e,t){return null;let n=e(el).byKey.get(t);')
             return replace_once(module, 'eI=(0,u.i1)(O.u,(e,{get:t})=>{let n=',
                 'eI=(0,u.i1)(O.u,(e,{get:t})=>{return null;let n=')
+        if current:
+            def hide_coding_history(module):
+                for anchor, value in [
+                    ('eb=(0,u.un)(R.u,({get:e,scope:t})=>{var n;', '[]'),
+                    ('function ed(e,t){let n=e(eu).byKey.get(t);', 'null'),
+                    ('eC=(0,u.i1)(R.u,(e,{get:t})=>{let n=', 'null'),
+                ]:
+                    body = anchor.index('){') + 2 if anchor.startswith('function') else anchor.index('=>{') + 3
+                    module = replace_once(module, anchor, anchor[:body] + f'return {value};' + anchor[body:])
+                return module
         source = patch_module(source, 'r6TF', hide_coding_history)
-    patches[MODE_FILE] = ('var focusedThreads=(' + policy + ')(' + json.dumps(mode) + ');'
+    patches[mode_file] = ('var focusedThreads=(' + policy + ')(' + json.dumps(mode) + ');'
                          'globalThis.__focusedThreadView=focusedThreads;\n' + source).encode()
     # The search merge helper is duplicated across lazy chunks. Cover every
     # definition so loading a chat picker cannot restore unfiltered results.
@@ -177,10 +239,10 @@ def patch_thread_lists(archive, patches, mode):
             'lU:function(e,t){e=e.filter(value=>globalThis.__focusedThreadView.allowsSearchResult(value));let')
         patches[path] = data.encode()
         search_copies += 1
-    if search_copies != 10:
+    if search_copies != (9 if current else 10):
         raise ConversionError(f'Unsupported search merge layout: {search_copies} copies')
 
-    native = patches.get(NATIVE_NOTIFICATIONS_FILE, archive.read(NATIVE_NOTIFICATIONS_FILE)).decode()
+    native = patches.get(native_file, archive.read(native_file)).decode()
     # Apply the origin filter before the SQL page is read, preserving real
     # pagination and avoiding blank pages with hidden rows or incorrect cursors.
     anchor = 'async readPage({hostId:e,cursor:t,filter:r,limit:n,manualOrder:i,sortKey:s,sourceHistory:a}){'
@@ -194,20 +256,40 @@ def patch_thread_lists(archive, patches, mode):
         'if(e.hostId.startsWith("chatgpt:"))return null;let{hostId:t,limit:r,')
     native = replace_once(native, 'async readThreadCount(e){return"chatgpt"===',
         'async readThreadCount(e){if(!globalThis.__focusedThreads.allowsHost(e))return 0;return"chatgpt"===')
-    native = replace_once(native, 'async readEntries(e){if(e.length>th.iFb)',
-        'async readEntries(e){e=e.filter(entry=>globalThis.__focusedThreads.allowsHost(entry.hostId));if(e.length>th.iFb)')
-    native = replace_once(native, 'return null==i?[]:[i]})}async removeMissingEntry(e){',
-        'return null==i||!globalThis.__focusedThreads.allows(i)?[]:[i]})}async removeMissingEntry(e){')
+    # The current catalog uses readEntries internally to verify archive mutations.
+    # Filter point reads at the renderer projection rather than in that store.
+    if not current:
+        native = replace_once(native, 'async readEntries(e){if(e.length>th.iFb)',
+            'async readEntries(e){e=e.filter(entry=>globalThis.__focusedThreads.allowsHost(entry.hostId));if(e.length>th.iFb)')
+        native = replace_once(native, 'return null==i?[]:[i]})}async removeMissingEntry(e){',
+            'return null==i||!globalThis.__focusedThreads.allows(i)?[]:[i]})}async removeMissingEntry(e){')
     native = replace_once(native, 'entries:t.entries,removedThreadIds:t.mutation.removedThreadIds,',
         'entries:t.entries.filter(entry=>globalThis.__focusedThreads.allows(entry)),removedThreadIds:t.mutation.removedThreadIds,')
-    patches[NATIVE_NOTIFICATIONS_FILE] = native.encode()
+    patches[native_file] = native.encode()
     return policy
 
 
-def patch_notifications(archive, patches, mode):
+def patch_notifications(archive, patches, mode, current=False):
     policy = Path(__file__).with_name('focused-notifications.cjs').read_text()
     policy = policy.split('module.exports = ', 1)[1].strip().removesuffix(';')
-    source = patches.get(NOTIFICATIONS_FILE, archive.read(NOTIFICATIONS_FILE)).decode()
+    renderer_file = CURRENT_SHELL_FILE if current else NOTIFICATIONS_FILE
+    native_file = CURRENT_NATIVE_FILE if current else NATIVE_NOTIFICATIONS_FILE
+    source = patches.get(renderer_file, archive.read(renderer_file)).decode()
+    source = (patch_current_notification_renderer if current else patch_legacy_notification_renderer)(source, mode)
+    source = 'var focusedNotifications=(' + policy + ')(' + json.dumps(mode) + ');\n' + source
+    patches[renderer_file] = source.encode()
+    # The native boundary also covers direct Dot messages, native push delivery
+    # and notifications created without the renderer (such as worktree failures).
+    native = patches.get(native_file, archive.read(native_file)).decode()
+    native = replace_once(native, 'showNotification(e,t,r,n,i,s){let a,o,',
+        'showNotification(e,t,r,n,i,s){'
+        'if(!globalThis.__focusedNotifications.allows(e)){s?.("disabled");n?.();return}'
+        'let a,o,')
+    patches[native_file] = native.encode()
+    return policy
+
+
+def patch_legacy_notification_renderer(source, mode):
     start = source.index('hY=(0,C.un)(k.u,({get:e})=>{')
     end = source.index(';function hQ()', start)
     original_badge = source[start:end]
@@ -247,25 +329,11 @@ def patch_notifications(archive, patches, mode):
             primaryDot:!!root&&(h===root||i?.attachedToThreadId===root)
         }))return;
         y.v.info("[desktop-notifications] show notification",''')
-    source = 'var focusedNotifications=(' + policy + ')(' + json.dumps(mode) + ');\n' + source
-    patches[NOTIFICATIONS_FILE] = source.encode()
-    # The native boundary also covers direct Dot messages, native push delivery
-    # and notifications created without the renderer (such as worktree failures).
-    native = patches.get(NATIVE_NOTIFICATIONS_FILE, archive.read(NATIVE_NOTIFICATIONS_FILE)).decode()
-    native = replace_once(native, 'showNotification(e,t,r,n,i,s){let a,o,',
-        'showNotification(e,t,r,n,i,s){'
-        'if(!globalThis.__focusedNotifications.allows(e)){s?.("disabled");n?.();return}'
-        'let a,o,')
-    patches[NATIVE_NOTIFICATIONS_FILE] = native.encode()
-    return policy
+    return source
 
 
-def make_patches(archive, mode):
-    package = json.loads(archive.read("package.json"))
-    if package.get("version") != SUPPORTED_VERSION:
-        raise ConversionError(f"Unsupported version {package.get('version')!r}; adapter supports {SUPPORTED_VERSION}")
+def patch_legacy_renderer(archive, patches, mode):
     name = APPS[mode]
-    patches = {}
     # Pin local presentation only. Never write the account's shared Work/Codex preference.
     source = archive.read(MODE_FILE).decode()
     source = replace_once(source,
@@ -352,6 +420,115 @@ def make_patches(archive, mode):
             settings_page = replace_once(settings_page, anchor, replacement)
             patches[settings_file] = settings_page.encode()
 
+def patch_current_notification_renderer(source, mode):
+    start = 'p_=(0,A.un)(k.u,({get:e})=>{'
+    end = ';function pI()'
+    start_index = source.index(start)
+    end_index = source.index(end, start_index)
+    badge = {
+        'codex': 'return e(py);',
+        'chatgpt': '''let host=e(ij.n);
+            return focusedNotifications.chatgptCount((0,ih.uX)(e(ih.zS)),host,entry=>{
+                let override=e(h8.Tp,entry.threadId);
+                return override?.hostId===host?override.status:entry.asyncStatus;
+            });''',
+        'dot': '''let profile=e(pd.DU);
+            return focusedNotifications.dotCount(profile?e(pM.ZK,profile.id).data:null);''',
+    }[mode]
+    source = source[:start_index] + start + badge + '})' + source[end_index:]
+    if mode == 'codex':
+        source = replace_once(source,
+            'let t=e(pm),n=e(pp.P),a=new Set(e(pf.bd).allSidebarThreadKeys),r=e(pd.aB)?new Set(e(pl.Lg)):null,',
+            'let t=new Set(e(pm)),n=e(pp.P),a=new Set(e(pf.bd).allSidebarThreadKeys),r=null;'
+            'for(let profile of e(po.Tr)??[])if(profile.active_root_thread_id)t.add(profile.active_root_thread_id);'
+            'let primary=e(pd.DU);if(primary?.active_root_thread_id)t.add(primary.active_root_thread_id);let ')
+    return replace_once(source, '_.v.info("[desktop-notifications] show notification",',
+        '''let root=n.get(pd.DU)?.active_root_thread_id;
+        if(!focusedNotifications.allows(b?{...S,fromDot:true}:S,{
+            hostId:e,
+            sourceKind:null==p?void 0:n.get(ih.Ns,{hostId:e,threadId:p})?.sourceKind,
+            primaryDot:!!root&&(p===root||s?.attachedToThreadId===root)
+        }))return;
+        _.v.info("[desktop-notifications] show notification",''')
+
+
+def patch_current_renderer(archive, patches, mode):
+    name = APPS[mode]
+    product = "codex" if mode == "codex" else "work"
+    source = archive.read(CURRENT_MODE_FILE).decode()
+    source = replace_once(source, 'h=(0,a.un)(u.u,({get:e})=>e(c.aR))',
+        'h=(0,a.un)(u.u,()=>c.' + ('_e' if mode == 'codex' else 'O$') + ')')
+    anchor = 'function g(e,t){let n=e.get(h),r=e.get(c.KT),'
+    source = replace_once(source, anchor, 'function g(e,t){return Promise.resolve();' + anchor.split('){', 1)[1])
+    source = replace_once(source, 'function E(e,t){"work"===t&&e.get(a.Lt)',
+        'function E(e,t){return;"work"===t&&e.get(a.Lt)')
+    anchor = 'function P({chatGptProductAccess:e,isModeToggleBlocked:t,chatSeatAccess:n,windowType:r,workOnlyModeEnabled:i=!1,workModeEnabled:a}){'
+    source = replace_once(source, anchor, anchor + 'return false;')
+    anchor = 'return s?u?void 0:"chat":"extension"===i?'
+    if mode == 'codex':
+        source = replace_once(source, anchor, 'return "work";' + anchor)
+    else:
+        source = replace_once(source, anchor, 'if(!a&&"extension"!==i)return u?void 0:"chat";' + anchor)
+    anchor = 'let f=(0,r.un)(u.u,({get:e})=>{let t=e(p.KT)?.explicit'
+    source = replace_once(source, anchor, anchor.replace('=>{', '=>{return ' + json.dumps(product) + ';'))
+    source = replace_once(source, 'sidebarProductMode:n?.sidebarProductMode??e.get(f)',
+        'sidebarProductMode:' + json.dumps(product))
+    patches[CURRENT_MODE_FILE] = source.encode()
+
+    shell = archive.read(CURRENT_SHELL_FILE).decode()
+    start = shell.index('function d2(e){let t,n,a,l,o,c,u,h,p,f,m,g,v,y,_,I,x,b,S,C,E,w,A,j,P,T=')
+    end = shell.index('let d3=', start)
+    if 'sidebarElectron.productMode.trigger' not in shell[start:end]:
+        raise ConversionError("Product switcher adapter did not match")
+    shell = shell[:start] + ('function d2(e){return(0,r.jsx)("div",{className:'
+        '"flex h-8 items-center px-2 text-heading-sm font-semibold",children:' +
+        json.dumps(name) + '})}') + shell[end:]
+    if mode == 'dot':
+        anchor = 'function yS(e){'
+        shell = replace_once(shell, anchor, '''function focusedDotRail(){
+            let scope=(0,c.gh)(p.u),navigate=(0,u.Zp)();
+            let settings=(0,u.zy)().pathname.startsWith("/settings");
+            let measure=(0,d.useCallback)(node=>{if(node)scope.set(et.Jy,node.clientWidth)},[scope]);
+            return (0,r.jsxs)(op,{ref:measure,className:"focused-dot-rail h-full",
+                "data-focused-dot-rail":true,"data-focused-dot-view":settings?"settings":"chat",children:[
+                    (0,r.jsx)("div",{className:"min-h-0 flex-1"}),
+                    (0,r.jsxs)("div",{className:"focused-dot-controls",children:[
+                        settings?(0,r.jsx)(sT.l,{"aria-label":"Back to chat",onClick:()=>navigate("/dots/home"),
+                            children:(0,r.jsx)(nW.IR,{})}):
+                            (0,r.jsx)(om,{onClick:()=>(0,sk.d1)("settings","sidebar_rail")}),
+                        (0,r.jsx)(lO,{compact:true,hideUsage:true})
+                    ]})
+                ]})}
+            ''' + anchor)
+        shell = replace_once(shell, 'hasCustomTitleBar:F,trailingSidebarSlot:a,footer:null,leftPanelSlot:s,leadingSidebarSlot:N,',
+            'hasCustomTitleBar:F,trailingSidebarSlot:null,footer:null,leadingSidebarSlot:null,'
+            'leftPanelSlot:{appearance:"content-surface",collapsible:false,minimumWidth:52,children:(0,r.jsx)(focusedDotRail,{})},')
+        shell = replace_once(shell, 'ec=(0,c.Ul)(eo),ed=n?.appearance',
+            'ec=((0,c.Ul)(eo),52),ed=n?.appearance')
+        shell = patch_module(shell, 'TL68', lambda module: replace_once(module,
+            '(0,a.jsx)(s.L,{contextualNavigation:h,children:d})',
+            '(0,a.jsx)(s.L,{contextualNavigation:null,children:'
+            '(0,a.jsxs)("div",{className:"focused-dot-settings-layout",children:['
+            '(0,a.jsx)("div",{className:"sidebar settings-dialog-sidebar relative flex min-h-0 shrink-0 flex-col overflow-hidden",children:h}),'
+            '(0,a.jsx)("div",{className:"focused-dot-settings-content",children:d})]})})'))
+        dot_page = archive.read(CURRENT_DOT_FILE).decode()
+        dot_page = replace_once(dot_page, 't8=(0,e6.Y_)(),t9="open"===t8',
+            't8=((0,e6.Y_)(),"closed"),t9=!1')
+        dot_page = replace_once(dot_page, 'oD=oE&&(tN?.open??oG)', 'oD=!1')
+        patches[CURRENT_DOT_FILE] = dot_page.encode()
+    patches[CURRENT_SHELL_FILE] = shell.encode()
+
+
+def make_patches(archive, mode):
+    package = json.loads(archive.read("package.json"))
+    version = package.get("version")
+    if version not in SUPPORTED_VERSIONS:
+        raise ConversionError(f"Unsupported version {version!r}; adapter supports {', '.join(SUPPORTED_VERSIONS)}")
+    name = APPS[mode]
+    patches = {}
+    current = version == SUPPORTED_VERSION
+    (patch_current_renderer if current else patch_legacy_renderer)(archive, patches, mode)
+
     # Remove mode commands from both renderer and native command registries.
     commands_removed = 0
     for path in archive.files:
@@ -373,8 +550,8 @@ def make_patches(archive, mode):
     if commands_removed < 3:
         raise ConversionError("Mode command adapter did not match")
 
-    thread_policy = patch_thread_lists(archive, patches, mode)
-    notification_policy = patch_notifications(archive, patches, mode)
+    thread_policy = patch_thread_lists(archive, patches, mode, current)
+    notification_policy = patch_notifications(archive, patches, mode, current)
     main = package["main"]
     runtime = Path(__file__).with_name('focused-runtime.cjs').read_text()
     runtime = runtime.replace('__FOCUSED_CONFIG__', json.dumps({'name': name, 'mode': mode}))
@@ -449,6 +626,12 @@ def make_patches(archive, mode):
                 css += ','.join(scope + selector.strip() for selector in selectors.split(',')) + '{' + declarations + '}'
         css += '.focused-dot-controls{display:flex;flex-direction:column;align-items:center;gap:8px;flex:none}.focused-dot-controls>*{flex:none!important}'
         html = replace_once(html, '<head>', '<head>\n<meta name="initial-route" content="/dots/home">')
+        if current:
+            css += '''
+                [data-app-shell-frame]:has(.focused-dot-rail[data-focused-dot-view="chat"]) [data-orbit-profile-trigger] {
+                    display:none!important;
+                }
+            '''
     else:
         css += '''[data-sidebar-navigation-root] a[href^="/dots"], [data-sidebar-destination*="orbit"], [data-sidebar-destination="builtin:dot-hub"], [data-sidebar-destination="builtin:presence"] {display:none!important}'''
     html = replace_once(html, '</head>', '<style id="focused-app-style">' + css + '</style></head>')
@@ -463,23 +646,35 @@ def make_patches(archive, mode):
 
 def inspect_source(path):
     path = path.expanduser().resolve()
-    archive = Asar(path / 'Contents/Resources/app.asar')
-    package = json.loads(archive.read('package.json'))
-    return path, archive, package
+    resources = path / 'Contents/Resources'
+    app = Asar(resources / 'app.asar')
+    package = json.loads(app.read('package.json'))
+    renderer = Asar(resources / 'webview.asar') if package.get('version') == SUPPORTED_VERSION else None
+    return path, AppArchives(app, renderer), package
 
 
 def choose_source(explicit):
     if explicit:
         return inspect_source(explicit)
     checked = []
+    candidates = []
     for path in [Path('/Applications/ChatGPT.app'), Path('/Applications/Codex.app'),
                  Path.home() / 'Applications/ChatGPT.app', Path.home() / 'Applications/Codex.app']:
         if not (path / 'Contents/Resources/app.asar').is_file():
             continue
-        candidate = inspect_source(path)
-        checked.append(f'{path}: {candidate[2].get("version")}')
-        if candidate[2].get('version') == SUPPORTED_VERSION:
+        try:
+            candidate = inspect_source(path)
+        except (ConversionError, OSError, ValueError, KeyError) as error:
+            checked.append(f'{path}: {error}')
+            continue
+        version = candidate[2].get('version')
+        checked.append(f'{path}: {version}')
+        if version == SUPPORTED_VERSION:
             return candidate
+        if version == LEGACY_VERSION:
+            candidates.append(candidate)
+    if candidates:
+        return candidates[0]
     raise ConversionError('No supported Electron bundle found. Checked: ' + '; '.join(checked))
 
 
@@ -534,7 +729,7 @@ def configure_app_icon(app, mode, info):
     info['CodexAppIconBaseName'] = 'focused-icon'
 
 
-def configure_bundle(app, name, mode, header_hash):
+def configure_bundle(app, name, mode, integrity):
     plist_path = app / 'Contents/Info.plist'
     info = plistlib.loads(plist_path.read_bytes())
     original_id = info['CFBundleIdentifier']
@@ -542,7 +737,7 @@ def configure_bundle(app, name, mode, header_hash):
     info.update(CFBundleName=name, CFBundleDisplayName=name, CFBundleIdentifier=bundle_id,
                 CrProductDirName=bundle_id, CFBundleAlternateNames=[name], MDItemKeywords=name)
     configure_app_icon(app, mode, info)
-    info['ElectronAsarIntegrity'] = {'Resources/app.asar': {'algorithm': 'SHA256', 'hash': header_hash}}
+    info['ElectronAsarIntegrity'] = {**info.get('ElectronAsarIntegrity', {}), **integrity}
     # Avoid stealing codex/http/https callbacks and document associations from the official app.
     for key in ['CFBundleURLTypes', 'CFBundleDocumentTypes', 'UTExportedTypeDeclarations',
                 'UTImportedTypeDeclarations', 'NSDockTilePlugIn', 'SUPublicEDKey']:
@@ -582,11 +777,8 @@ def build(source, archive, mode, patches, destination):
             if app.exists():
                 shutil.rmtree(app)
             run(['/usr/bin/ditto', source, app])
-        target = app / 'Contents/Resources/app.asar'
-        rewritten = target.with_suffix('.new')
-        header_hash = archive.repack(rewritten, patches)
-        rewritten.replace(target)
-        configure_bundle(app, name, mode, header_hash)
+        integrity = archive.repack(app / 'Contents/Resources', patches)
+        configure_bundle(app, name, mode, integrity)
         entitlements = Path(stage) / 'entitlements.plist'
         entitlements.write_bytes(plistlib.dumps({
             'com.apple.security.cs.allow-jit': True,
@@ -599,12 +791,6 @@ def build(source, archive, mode, patches, destination):
         run(['/usr/bin/codesign', '--force', '--deep', '--sign', '-', '--options', 'runtime',
              '--entitlements', entitlements, app])
         run(['/usr/bin/codesign', '--verify', '--deep', '--strict', app])
-        generated = Asar(target)
-        if hashlib.sha256(generated.raw_header).hexdigest() != header_hash:
-            raise ConversionError('Repacked header integrity mismatch')
-        for path, expected in patches.items():
-            if generated.read(path) != expected:
-                raise ConversionError(f'Repacked file mismatch: {path}')
         # Put provenance outside the signed bundle instead, so verification remains valid.
         final = destination / (name + '.app')
         app.rename(final)

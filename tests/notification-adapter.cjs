@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const createPolicy = require('../focused-notifications.cjs');
 const fixtures = JSON.parse(fs.readFileSync(0, 'utf8'));
 const state = {
-  primary: { id: 'my-dot', active_root_thread_id: 'dot-root' },
+  primary: { id: 'my-dot', active_root_thread_id: 'dot-root', is_primary: true },
   room: { data: { hasUnread: true, unreadMessageCount: 3 } },
   profiles: [{ active_root_thread_id: 'dot-root' }, { active_root_thread_id: 'other-dot-root' }],
   subagents: new Set(['subagent']),
@@ -14,6 +14,7 @@ const state = {
   sidebar: { allSidebarThreadKeys: ['coding', 'dot-root', 'other-dot-root', 'subagent', 'automation'] },
   unread: ['coding', 'dot-root', 'other-dot-root', 'subagent', 'automation'],
   primaryFeature: false,
+  unreadLegacyCodex: [],
   host: 'chatgpt:account:user',
   catalog: [
     { sourceKind: 'chatgpt', hostId: 'chatgpt:account:user', threadId: 'chat', asyncStatus: 4 },
@@ -25,9 +26,19 @@ const state = {
 const get = (atom, arg) => atom === 'conversationId' ? arg : atom === 'override'
   ? arg === 'read-chat' ? { hostId: state.host, status: null } : null
   : state[atom];
+const codingContext = {
+  A: { un: (_, fn) => fn({ get }) }, k: { u: null }, pm: 'subagents',
+  pp: { P: 'automations' }, pv: 'unreadLegacyCodex', pf: { bd: 'sidebar' }, po: { Tr: 'profiles' },
+  pd: { DU: 'primary' }, pe: { Qh: 'unread' }, o7: { lP: 'product' },
+  uW: { Pc: threadId => ({ kind: 'local', threadId }) }, uL: { ic: 'conversationId' },
+};
 function badge(mode) {
   return vm.runInNewContext(fixtures[mode].badge, {
     focusedNotifications: createPolicy(mode), get,
+    A: { un: (_, fn) => fn({ get: (atom, arg) => atom === 'codingBadge'
+      ? vm.runInNewContext(fixtures.codex.codingBadge, codingContext) : get(atom, arg) }) },
+    py: 'codingBadge', pd: { DU: 'primary' }, pM: { ZK: 'room' },
+    ij: { n: 'host' }, ih: { zS: 'catalog', uX: entries => entries }, h8: { Tp: 'override' },
     C: { un: (_, fn) => fn({ get }) }, k: { u: null },
     hH: { DU: 'primary', aB: 'primaryFeature' }, pt: { ZK: 'room' },
     st: { n: 'host' }, rJ: { zS: 'catalog', uX: entries => entries }, hO: { Tp: 'override' },

@@ -19,7 +19,7 @@ Requires macOS, Python 3.9+, and Apple's command line tools (`clang`, `codesign`
 
 ## Compatibility
 
-The adapter currently supports **26.1120.50957**. The newer Electron bundle can be installed as `/Applications/ChatGPT.app` or `/Applications/Codex.app`. ChatGPT Classic is not supported. Auto-detection selects a compatible bundle and prints its path. Unsupported builds fail before any application is copied; update the adapter when the official bundle changes.
+The adapter supports Electron builds **26.1201.41126** and **26.1120.50957**. The source can be installed as `ChatGPT.app` or `Codex.app`. Auto-detection prefers the newer supported build and prints its path. ChatGPT Classic and other builds are rejected before the converter copies any applications.
 
 ```sh
 python3 split_chatgpt.py --source /Applications/Codex.app --destination ~/Applications
@@ -82,7 +82,7 @@ Modified bundles are signed locally (ad hoc), not with OpenAI's identity. OS per
 
 ## Implementation and validation
 
-ASAR repacking preserves unpacked native modules and symlinks, recalculates changed-file hashes, the header hash, and Electron's framework integrity digest, then signs and verifies the generated bundle. Integrity validation remains enabled. See [Electron ASAR integrity](https://www.electronjs.org/docs/latest/tutorial/asar-integrity) and the [framework digest implementation](https://github.com/electron/electron/blob/main/shell/common/asar/integrity_digest.mm).
+The converter repacks `app.asar` and, on 26.1201.41126, the separate `webview.asar`. It preserves unpacked native modules and symlinks, recalculates changed-file and archive-header hashes, and updates Electron's framework integrity digest before signing and verifying each bundle. Integrity validation remains enabled. See [Electron ASAR integrity](https://www.electronjs.org/docs/latest/tutorial/asar-integrity) and the [framework digest implementation](https://github.com/electron/electron/blob/main/shell/common/asar/integrity_digest.mm).
 
 Run the tests with Python's standard library; no Python dependencies need to be installed:
 
@@ -96,7 +96,7 @@ The archive tests cover repacking, integrity hashes, preserved native modules an
 
 Notification tests exercise mixed-source routing, the patched badge selectors, and native delivery guards without displaying real alerts. Thread tests cover source ownership, older Codex tasks, project pagination constraints, intact history-cache writes, and every bundled copy of the search merge helper. Generated renderer/native scripts are also checked for JavaScript syntax errors. Each build verifies its signature and repacked file contents.
 
-The current milestone passed **18 tests** against the supported source version. Live launch checks reached all three apps' composers. MyDot's chat rail and Settings layout were visually checked. Live searches confirmed that a Codex thread appears in MyCodex and is absent from MyChatGPT, with the reverse result for a ChatGPT conversation. Live incoming notification delivery, full conversation workflows, and account-specific authentication still require real-world validation.
+On 26.1201.41126, all three apps built, passed signature verification, and opened their windows. The MyDot launch check also exercised the 52-point rail, the 240-point Settings column, and Back to chat. Live incoming notifications, account-specific authentication, and full conversation workflows still require real-world validation.
 
 Keep `split_chatgpt.py`, `focused-launcher.c`, `focused-runtime.cjs`, `focused-notifications.cjs`, `focused-threads.cjs`, and the `assets` directory together. The converter compiles the launcher and prepends the runtime when creating each copy. Generated application bundles are not included in this repository.
 

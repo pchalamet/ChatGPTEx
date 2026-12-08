@@ -9,15 +9,18 @@ import shutil
 
 from split_chatgpt import (Asar, ConversionError, make_patches, replace_once, choose_source,
                           SETTINGS_LAYOUTS, NOTIFICATIONS_FILE, NATIVE_NOTIFICATIONS_FILE)
-from split_chatgpt import patch_module, MODE_FILE
+from split_chatgpt import (
+    AppArchives, CURRENT_MODE_FILE, CURRENT_NATIVE_FILE, CURRENT_SHELL_FILE,
+    MODE_FILE, SIDEBAR_FILE, SUPPORTED_VERSION, patch_module,
+)
 
 
-def fixture(path):
+def fixture(path, first_name="first.txt", prefix=""):
     header = {'files': {
-        'first.txt': {'size': 3, 'offset': '0', 'integrity': {'blockSize': 2}},
-        'nested': {'files': {'last.txt': {'size': 4, 'offset': '3'}}},
-        'native.node': {'size': 20, 'unpacked': True},
-        'alias': {'link': 'nested/last.txt'},
+        first_name: {'size': 3, 'offset': '0', 'integrity': {'blockSize': 2}},
+        prefix + 'nested': {'files': {'last.txt': {'size': 4, 'offset': '3'}}},
+        prefix + 'native.node': {'size': 20, 'unpacked': True},
+        prefix + 'alias': {'link': prefix + 'nested/last.txt'},
     }}
     raw = json.dumps(header).encode()
     padding = (-len(raw)) % 4
@@ -42,6 +45,24 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(len(integrity['blocks']), 7)
             self.assertEqual(header_hash, hashlib.sha256(result.raw_header).hexdigest())
             self.assertEqual(source.read_bytes()[-7:], b'oldtail')
+
+    def test_repack_keeps_native_and_renderer_in_their_original_archives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            fixture(source / 'app.asar')
+            fixture(source / 'webview.asar', 'index.html', 'webview-')
+            archives = AppArchives(Asar(source / 'app.asar'), Asar(source / 'webview.asar'))
+            output = source / 'output'
+            output.mkdir()
+            integrity = archives.repack(output, {'first.txt': b'main', 'index.html': b'renderer'})
+            self.assertEqual(set(integrity), {'Resources/app.asar', 'Resources/webview.asar'})
+            for name, path, expected in [('app.asar', 'first.txt', b'main'),
+                                         ('webview.asar', 'index.html', b'renderer')]:
+                repacked = Asar(output / name)
+                self.assertEqual(repacked.read(path), expected)
+                self.assertEqual(integrity[f'Resources/{name}']['hash'],
+                                 hashlib.sha256(repacked.raw_header).hexdigest())
+                self.assertEqual(Asar(source / name).read(path), b'old')
 
     def test_refuses_unknown_and_unpacked_patch(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -69,18 +90,25 @@ class InstalledAdapterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            cls.source, cls.archive, _ = choose_source(None)
+            cls.source, cls.archive, package = choose_source(None)
         except (ConversionError, OSError):
             raise unittest.SkipTest('Supported installed app unavailable')
+        cls.current = package['version'] == SUPPORTED_VERSION
+        cls.mode_file = CURRENT_MODE_FILE if cls.current else MODE_FILE
+        cls.sidebar_file = CURRENT_SHELL_FILE if cls.current else SIDEBAR_FILE
+        cls.notifications_file = CURRENT_SHELL_FILE if cls.current else NOTIFICATIONS_FILE
+        cls.native_file = CURRENT_NATIVE_FILE if cls.current else NATIVE_NOTIFICATIONS_FILE
+        cls.patches = {mode: make_patches(cls.archive, mode) for mode in ('codex', 'chatgpt', 'dot')}
 
     def test_modes_are_distinct_and_no_account_preference_write(self):
         for mode, expected in [('codex', 'codex'), ('chatgpt', 'work'), ('dot', 'work')]:
-            patches = make_patches(self.archive, mode)
-            mode_js = patches['webview/assets/async/49792.d8d33ace73.js'].decode()
+            patches = self.patches[mode]
+            mode_js = patches[self.mode_file].decode()
             self.assertIn('return ' + json.dumps(expected) + ';let t=', mode_js)
             self.assertEqual('return \"work\";return s?u?' in mode_js, mode == 'codex')
-            self.assertIn('function m(e,t){return Promise.resolve();', mode_js)
-            sidebar = patches['webview/assets/async/163341.a0e14d03d9.js'].decode()
+            setter = 'g' if self.current else 'm'
+            self.assertIn(f'function {setter}(e,t){{return Promise.resolve();', mode_js)
+            sidebar = patches[self.sidebar_file].decode()
             self.assertNotIn('sidebarElectron.productMode.trigger', sidebar)
             html = patches['webview/index.html'].decode()
             self.assertEqual('content="/dots/home"' in html, mode == 'dot')
@@ -98,10 +126,11 @@ class InstalledAdapterTests(unittest.TestCase):
             if path.startswith('webview/') and path.endswith('.js')
             and b'sidebar settings-dialog-sidebar' in self.archive.read(path)
         }
-        self.assertEqual(layouts, set(SETTINGS_LAYOUTS))
-        dot = make_patches(self.archive, 'dot')
-        chatgpt = make_patches(self.archive, 'chatgpt')
-        for path, (jsx, shell, navigation) in SETTINGS_LAYOUTS.items():
+        settings_layouts = {CURRENT_SHELL_FILE: ('a', 's.L', 'h')} if self.current else SETTINGS_LAYOUTS
+        self.assertEqual(layouts, set(settings_layouts))
+        dot = self.patches['dot']
+        chatgpt = self.patches['chatgpt']
+        for path, (jsx, shell, navigation) in settings_layouts.items():
             anchor = f'(0,{jsx}.jsx)({shell},{{contextualNavigation:{navigation},children:d}})'
             self.assertNotIn(anchor.encode(), dot[path])
             self.assertIn(f'(0,{jsx}.jsx)({shell},{{contextualNavigation:null,children:'.encode(), dot[path])
@@ -111,20 +140,27 @@ class InstalledAdapterTests(unittest.TestCase):
     def test_notification_badges_and_native_delivery(self):
         fixtures = {}
         for mode in ['codex', 'chatgpt', 'dot']:
-            patches = make_patches(self.archive, mode)
-            renderer = patches[NOTIFICATIONS_FILE].decode()
-            start = renderer.index('hY=(0,C.un)') + len('hY=')
-            end = renderer.index(';function hQ()', start)
-            native = patches[NATIVE_NOTIFICATIONS_FILE].decode()
+            patches = self.patches[mode]
+            renderer = patches[self.notifications_file].decode()
+            badge, next_function = ('p_=', 'pI') if self.current else ('hY=', 'hQ')
+            start = renderer.index(badge + ('(0,A.un)' if self.current else '(0,C.un)')) + len(badge)
+            end = renderer.index(f';function {next_function}()', start)
+            native = patches[self.native_file].decode()
             begin = native.index('showNotification(e,t,r,n,i,s){') + len('showNotification(e,t,r,n,i,s){')
             finish = native.index('let a,o,', begin)
             fixtures[mode] = {'badge': renderer[start:end], 'nativeGuard': native[begin:finish]}
+            if self.current and mode == 'codex':
+                start = renderer.index('py=(0,A.un)') + len('py=')
+                end = renderer.index(',p_=(0,A.un)', start)
+                fixtures[mode]['codingBadge'] = renderer[start:end]
             with tempfile.TemporaryDirectory() as folder:
-                for index, path in enumerate([MODE_FILE, NOTIFICATIONS_FILE, NATIVE_NOTIFICATIONS_FILE]):
-                    script = Path(folder) / (str(index) + ('.mjs' if path.startswith('webview/') else '.cjs'))
-                    script.write_bytes(patches[path])
+                for path, data in patches.items():
+                    if not path.endswith('.js'):
+                        continue
+                    script = Path(folder) / ('check.mjs' if path.startswith('webview/') else 'check.cjs')
+                    script.write_bytes(data)
                     result = subprocess.run(['node', '--check', str(script)], capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr[:1000])
+                    self.assertEqual(result.returncode, 0, f'{path}: {result.stderr[:1000]}')
         result = subprocess.run(['node', str(Path(__file__).with_name('notification-adapter.cjs'))],
                                 input=json.dumps(fixtures), capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr[:2000])
@@ -133,18 +169,18 @@ class InstalledAdapterTests(unittest.TestCase):
     def test_thread_views_preserve_history_writes_and_native_page_filters(self):
         fixtures = {}
         for mode in ['codex', 'chatgpt', 'dot']:
-            patches = make_patches(self.archive, mode)
-            renderer = patches[MODE_FILE].decode()
+            patches = self.patches[mode]
+            renderer = patches[self.mode_file].decode()
             modules = {}
             for name in ['p0Ph', 'VrzK', 'B5Qz']:
                 def capture(module):
                     modules[name] = module[module.index('(function(') + 1:-1]
                     return module
                 patch_module(renderer, name, capture)
-            native = patches[NATIVE_NOTIFICATIONS_FILE].decode()
+            native = patches[self.native_file].decode()
             anchor = 'async readPage({hostId:e,cursor:t,filter:r,limit:n,manualOrder:i,sortKey:s,sourceHistory:a}){'
             start = native.index(anchor) + len(anchor)
-            end = native.index('eRP(n,"page limit")', start)
+            end = native.index('eMe(n,"page limit")' if self.current else 'eRP(n,"page limit")', start)
             search_functions = []
             for path in self.archive.files:
                 if not path.startswith('webview/') or not path.endswith('.js'):
@@ -158,12 +194,7 @@ class InstalledAdapterTests(unittest.TestCase):
                 begin = patched.index('lU:function(e,t){') + len('lU:')
                 finish = patched.index('},tZ:function', begin) + 1
                 search_functions.append(patched[begin:finish])
-                with tempfile.TemporaryDirectory() as folder:
-                    script = Path(folder) / 'search.mjs'
-                    script.write_text(patched)
-                    result = subprocess.run(['node', '--check', str(script)], capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr[:1000])
-            self.assertEqual(len(search_functions), 10)
+            self.assertEqual(len(search_functions), 9 if self.current else 10)
             fixtures[mode] = {'modules': modules, 'pageGuard': native[start:end], 'search': search_functions}
         result = subprocess.run(['node', str(Path(__file__).with_name('thread-list-adapter.cjs'))],
                                 input=json.dumps(fixtures), capture_output=True, text=True)
